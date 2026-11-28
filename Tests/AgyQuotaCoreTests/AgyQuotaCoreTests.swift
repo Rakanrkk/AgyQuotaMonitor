@@ -490,4 +490,29 @@ final class AgyQuotaCoreTests: XCTestCase {
         // 距最后一次调用才过 5s (<15s)，但距首次待处理已满 65s (>=60s)，应放行
         XCTAssertTrue(coord.shouldTrigger(enabled: true, cooldownSeconds: 180, isSyncing: false, at: burstStart.addingTimeInterval(65)))
     }
+
+    func testLogAuthTimestampIgnoresHeartbeatMtimeDrift() throws {
+        try FileManager.default.createDirectory(at: paths.cliLogDir, withIntermediateDirectories: true)
+
+        // 旧会话文件：05:10 鉴权为 old@example.com，但 07:26 写了心跳日志导致文件 mtime 最新
+        let oldSessionLog = paths.cliLogDir.appendingPathComponent("acp-server-20261129_051000-1001.log")
+        let oldContent = """
+        I1129 05:10:00.123456      42 server_oauth.go:221] applyAuthResult: email=old-session@example.com, authMethod=consumer
+        I1129 07:26:39.000000     100 runner.go:507] Monitor heartbeat
+        """
+        try oldContent.write(to: oldSessionLog, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: oldSessionLog.path)
+
+        // 新登录文件：07:25 鉴权为 newer-login@example.com，但文件 mtime 比旧会话早 5 分钟
+        let newerLoginLog = paths.cliLogDir.appendingPathComponent("cli-20261129_072558.log")
+        let newerContent = """
+        I1129 07:25:58.656255     331 server_oauth.go:221] applyAuthResult: email=newer-login@example.com, authMethod=consumer
+        """
+        try newerContent.write(to: newerLoginLog, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -300)], ofItemAtPath: newerLoginLog.path)
+
+        let store = QuotaStore(paths: paths)
+        let detected = try XCTUnwrap(store.detectLatestActiveEmailFromLogs())
+        XCTAssertEqual(detected.email, "newer-login@example.com")
+    }
 }

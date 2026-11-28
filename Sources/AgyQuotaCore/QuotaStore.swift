@@ -285,48 +285,59 @@ public struct QuotaStore: Sendable {
         }
     }
 
-    // MARK: - 从本地日志识别最新活跃邮箱
+    // MARK: - 从本地日志识别最新鉴权邮箱（按行内真实鉴权时间，不受文件 mtime 心跳漂移影响）
 
-    /// 同时扫描 CLI 与 Orca 隔离会话日志目录下最近 5 个日志文件，返回时间戳最新的活跃邮箱
-    public func detectLatestActiveEmailFromLogs() -> DetectedLogEmail? {
+    /// 同时扫描 CLI 与 Orca 隔离会话日志目录，解析各文件 `applyAuthResult: email=` 行内真实时间戳，
+    /// 返回最近一次鉴权登录的邮箱及其真实鉴权时间（绝不以文件 mtime 冒充活跃时间，避免旧长连接心跳引起账号漂移）。
+    public func detectLatestActiveEmailFromLogs(now: Date = Date()) -> DetectedLogEmail? {
         let fm = FileManager.default
         let logDirs = [paths.cliLogDir, paths.orcaChatLogDir]
         var seenDirs = Set<String>()
-        var candidates: [(URL, Date)] = []
+        var seenFiles = Set<String>()
+        var candidateFiles: [(url: URL, created: Date, mtime: Date)] = []
 
         for dir in logDirs {
             let canonical = dir.standardizedFileURL.path
             guard seenDirs.insert(canonical).inserted else { continue }
             guard let entries = try? fm.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey],
                 options: [.skipsHiddenFiles]
             ) else {
                 continue
             }
 
-            let dirFiles = entries.compactMap { url -> (URL, Date)? in
+            let allLogs = entries.compactMap { url -> (url: URL, created: Date, mtime: Date)? in
                 let name = url.lastPathComponent
                 guard name.hasSuffix(".log"),
                       name.hasPrefix("acp-server-") || name.hasPrefix("cli-") else {
                     return nil
                 }
-                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey])
                 guard values?.isRegularFile == true else { return nil }
-                return (url, values?.contentModificationDate ?? Date.distantPast)
+                let mtime = values?.contentModificationDate ?? Date.distantPast
+                let created = values?.creationDate ?? mtime
+                return (url, created, mtime)
             }
-            .sorted { $0.1 > $1.1 }
-            .prefix(5)
 
-            candidates.append(contentsOf: dirFiles)
+            // 取按文件名（启动时间）最新的 10 个 + 按 mtime 最新的 10 个，既覆盖新启动会话也覆盖长连接内重新登录
+            let byName = allLogs.sorted { $0.url.lastPathComponent > $1.url.lastPathComponent }.prefix(10)
+            let byMtime = allLogs.sorted { $0.mtime > $1.mtime }.prefix(10)
+
+            for item in Array(byName) + Array(byMtime) {
+                let path = item.url.standardizedFileURL.path
+                if seenFiles.insert(path).inserted {
+                    candidateFiles.append(item)
+                }
+            }
         }
 
-        candidates.sort { $0.1 > $1.1 }
-
         let marker = "applyAuthResult: email="
-        for (url, mtime) in candidates {
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            var lastEmail: String?
+        var latestDetected: DetectedLogEmail?
+
+        for item in candidateFiles {
+            guard let text = try? String(contentsOf: item.url, encoding: .utf8) else { continue }
+            let inferredYear = Self.extractYearFromLogFilename(item.url.lastPathComponent)
             text.enumerateLines { line, _ in
                 guard let range = line.range(of: marker) else { return }
                 let tail = line[range.upperBound...]
@@ -334,18 +345,91 @@ public struct QuotaStore: Sendable {
                     ch != "," && ch != " " && ch != "\t" && ch != "\r"
                 }
                 let candidate = String(emailPart).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !candidate.isEmpty && candidate.contains("@") {
-                    lastEmail = candidate
+                guard !candidate.isEmpty && candidate.contains("@") else { return }
+
+                let authTime = Self.parseGlogTimestamp(line: line, preferredYear: inferredYear, now: now) ?? item.created
+                if let existing = latestDetected {
+                    if authTime > existing.timestamp {
+                        latestDetected = DetectedLogEmail(email: candidate, timestamp: authTime)
+                    }
+                } else {
+                    latestDetected = DetectedLogEmail(email: candidate, timestamp: authTime)
                 }
             }
-            if let lastEmail {
-                return DetectedLogEmail(email: lastEmail, timestamp: mtime)
+        }
+        return latestDetected
+    }
+
+    public func detectActiveEmailFromLogs() -> String? {
+        detectLatestActiveEmailFromLogs()?.email
+    }
+
+    /// 从日志文件名（如 `cli-20261129_072558.log`）提取 4 位年份
+    private static func extractYearFromLogFilename(_ filename: String) -> Int? {
+        let chars = Array(filename)
+        guard chars.count >= 8 else { return nil }
+        for i in 0...(chars.count - 8) {
+            if chars[i] == "2", chars[i + 1] == "0",
+               chars[i + 2].isNumber, chars[i + 3].isNumber,
+               chars[i + 4].isNumber, chars[i + 5].isNumber,
+               chars[i + 6].isNumber, chars[i + 7].isNumber {
+                if let year = Int(String(chars[i..<(i + 4)])), year >= 2020 && year <= 2100 {
+                    return year
+                }
             }
         }
         return nil
     }
 
-    public func detectActiveEmailFromLogs() -> String? {
-        detectLatestActiveEmailFromLogs()?.email
+    /// 解析 glog 行首时间戳，格式如 `I1129 07:25:58.656255 ...`
+    public static func parseGlogTimestamp(line: String, preferredYear: Int? = nil, now: Date = Date()) -> Date? {
+        guard line.count >= 15 else { return nil }
+        let chars = Array(line)
+        let level = chars[0]
+        guard level == "I" || level == "W" || level == "E" || level == "F" else { return nil }
+        guard chars[5] == " ", chars[8] == ":", chars[11] == ":" else { return nil }
+
+        guard let month = Int(String(chars[1...2])),
+              let day = Int(String(chars[3...4])),
+              let hour = Int(String(chars[6...7])),
+              let minute = Int(String(chars[9...10])),
+              let second = Int(String(chars[12...13])) else {
+            return nil
+        }
+
+        var nanosecond = 0
+        if chars.count > 15 && chars[14] == "." {
+            var idx = 15
+            var fracStr = ""
+            while idx < chars.count && chars[idx].isNumber && fracStr.count < 9 {
+                fracStr.append(chars[idx])
+                idx += 1
+            }
+            if !fracStr.isEmpty {
+                let padded = fracStr.padding(toLength: 9, withPad: "0", startingAt: 0)
+                nanosecond = Int(padded) ?? 0
+            }
+        }
+
+        let calendar = Calendar.current
+        let baseYear = preferredYear ?? calendar.component(.year, from: now)
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = calendar.timeZone
+        comps.year = baseYear
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = second
+        comps.nanosecond = nanosecond
+
+        guard let parsed = calendar.date(from: comps) else { return nil }
+        // 若未从文件名拿到年份且解析出跨年未来时间，则回退一年
+        if preferredYear == nil && parsed.timeIntervalSince(now) > 86_400 {
+            comps.year = baseYear - 1
+            return calendar.date(from: comps) ?? parsed
+        }
+        return parsed
     }
 }
